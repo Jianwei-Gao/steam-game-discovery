@@ -255,7 +255,7 @@ export default function App() {
 
       <main className="content">
         {results.length === 0 && !loading && !error && (
-          <p className="empty">No results yet — submit a query to begin.</p>
+          <p className="empty">No results yet - submit a query to begin.</p>
         )}
 
         <ul className="results">

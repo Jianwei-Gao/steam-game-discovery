@@ -1,5 +1,5 @@
 """
-recommender.py — Similar-game lookup over the Qdrant `game_descriptions` collection.
+recommender.py — Similar-game lookup over the description/review collection.
 
 Usage:
     from recommender import GameRecommender
@@ -12,70 +12,98 @@ Usage:
 
 import pickle
 import numpy as np 
+import pandas as pd
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from fastapi import HTTPException, status
-from qdrant_client import QdrantClient
-from qdrant_client.models import (
-    Filter,
-    FieldCondition,
-    MatchValue,
-    MatchAny,
-    ScoredPoint
-)
 
-DESCRIPTION_COLLECTION = "game_descriptions"
-REVIEW_COLLECTION = "game_reviews"
 ZERO_GUARD = 1e-12
-SCROLL_SIZE = 50000
+REVIEWS_PER_GAME = 10
+REVIEW_COLS = [f"review_{i}" for i in range(1, REVIEWS_PER_GAME + 1)]
+EMBEDDING_COLS = [f"review_{i}_embedding" for i in range(1, REVIEWS_PER_GAME + 1)]
 
 FILE_DIR = Path(__file__).resolve().parent 
+DATA_DIR = FILE_DIR / "data" / "steam_data"
 DESC_CACHE_PATH = FILE_DIR / "cache" / "desc_cache.pkl"
 REVIEW_CACHE_PATH = FILE_DIR / "cache" / "review_cache.pkl"
 
-def _cosine(a: np.ndarray, b: np.ndarray) -> float:
-    na = np.linalg.norm(a)
-    nb = np.linalg.norm(b)
-    if na < ZERO_GUARD or nb < ZERO_GUARD:
-        return 0.0
-    return float(np.dot(a,b)/(na * nb))
+DF_DESCRIPTION_PATH = DATA_DIR / "descriptions.parquet"
+DF_REVIEW_PATH = DATA_DIR / "reviews.parquet"
+DF_DESCRIPTION_EMBEDDING_PATH = DATA_DIR / "descriptions_embedding.parquet"
+DF_REVIEW_EMBEDDING_PATH = DATA_DIR / "reviews_embedding.parquet"
 
-def _pairwise_cosine(va: np.ndarray, vb: np.ndarray) -> np.ndarray:
-    """(na, nb) matrix of cos(va[i], vb[j])."""
-    va_norms = np.linalg.norm(va, axis=1, keepdims=True)
-    vb_norms = np.linalg.norm(vb, axis=1, keepdims=True)
-    return (va @ vb.T) / (va_norms * vb_norms.T + ZERO_GUARD)
+@dataclass
+class ScoredPoint:
+    id: int
+    score: float = 0.0
+    payload: dict[str, Any] = field(default_factory=dict)
+    vector: np.ndarray | None = None
+    version: int = 0
+
+# def _cosine(a: np.ndarray, b: np.ndarray) -> float:
+#     na = np.linalg.norm(a)
+#     nb = np.linalg.norm(b)
+#     if na < ZERO_GUARD or nb < ZERO_GUARD:
+#         return 0.0
+#     return float(np.dot(a,b)/(na * nb))
+
+# def _pairwise_cosine(va: np.ndarray, vb: np.ndarray) -> np.ndarray:
+#     """(na, nb) matrix of cos(va[i], vb[j])."""
+#     va_norms = np.linalg.norm(va, axis=1, keepdims=True)
+#     vb_norms = np.linalg.norm(vb, axis=1, keepdims=True)
+#     return (va @ vb.T) / (va_norms * vb_norms.T + ZERO_GUARD)
+
+def _read_parquet(path: Path, columns: list[str] | None = None) -> pd.DataFrame:
+    if not path.exists():
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                            detail=f"Required data file missing: {path}")
+    try:
+        return pd.read_parquet(path, columns=columns)
+    except (ValueError, KeyError):
+        return pd.read_parquet(path)
+
+def _vector_size(series: pd.Series) -> int:
+    for v in series.to_numpy():
+        if v is not None and not (isinstance(v, float) and pd.isna(v)):
+            return len(v)
+    raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail="Could not determine embedding dimension (all values null).")
+
+def _fill_f32(series: pd.Series, out: np.ndarray) -> np.ndarray:
+    """Copy an object-dtype Series of vectors into a preallocated float32 (n, d) buffer."""
+    arr = series.to_numpy()
+    for i in range(arr.shape[0]):
+        out[i] = arr[i]
+    return out
+
+def _dump_cache(path: Path, obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as f:
+        pickle.dump(obj, f, protocol=pickle.HIGHEST_PROTOCOL)
 
 
 class GameRecommender:
-    def __init__(self, client: QdrantClient | None = None):
-        self.client = client or QdrantClient(host="qdrant", port=6333, grpc_port=6334, prefer_grpc=True, timeout=30.0)
+    def __init__(self):
         self._name_to_appid: dict[str, int] | None = None 
         self._desc_cache = None 
         self._review_cache = None 
-        
+        self._desc_index = None 
+        self._review_align = None   
+
     def _build_name_to_appid(self) -> None:
         if self._name_to_appid is not None:
             return
 
         self._name_to_appid = {}
-        offset = None
-        while True:
-            records, offset = self.client.scroll(
-                collection_name=DESCRIPTION_COLLECTION,
-                limit=SCROLL_SIZE,
-                offset=offset,
-                with_payload=["appid", "name"],
-                with_vectors=False,
-            )
-            for r in records:
-                name = r.payload.get("name")
-                if not name:
-                    continue
-                key = name.strip().lower()
-                # On name collisions, keep the first one seen
-                self._name_to_appid.setdefault(key, r.payload["appid"])
-            if offset is None:
-                break        
+        appids, names, _, _ = self._build_desc_cache()
+        for name, appid in zip(names, appids.tolist()):
+            if not name:
+                continue
+            key = name.strip().lower()
+            # On name collisions, keep the first one seen
+            self._name_to_appid.setdefault(key, int(appid))
+            
 
     def _build_desc_cache(self):
         if self._desc_cache is not None:
@@ -86,34 +114,50 @@ class GameRecommender:
                 self._desc_cache = pickle.load(f)
             return self._desc_cache
         
-        appids, names, review_score, vectors = [], [], [], []
-        offset = None
-        while True:
-            records, offset = self.client.scroll(
-                collection_name=DESCRIPTION_COLLECTION, 
-                limit=SCROLL_SIZE,
-                offset=offset, 
-                with_payload=["appid", "name", "review_score"],
-                with_vectors=True,
-            )
-            for p in records:
-                appids.append(int(p.payload["appid"]))
-                names.append(p.payload["name"])
-                review_score.append(int(p.payload["review_score"]))
-                vectors.append(p.vector)
-            if offset is None:
-                break
-        M = np.asarray(vectors, dtype=np.float32)
+        df_description = _read_parquet(
+            DF_DESCRIPTION_PATH, columns=["appid", "name"]
+        )
+        df_description_embedding = _read_parquet(
+            DF_DESCRIPTION_EMBEDDING_PATH, columns=["appid", "embedding"]
+        )
+
+        df_review = _read_parquet(DF_REVIEW_PATH, columns=["appid", "review_score", "review_10"])
+        df_review = df_review[df_review["review_10"].notna()].reset_index(drop=True)
+        df_review_score = (
+            df_review[["appid", "review_score"]]
+            .drop_duplicates(subset=["appid"])
+            .reset_index(drop=True)
+        )
+
+        desc_merged = (
+            df_description
+            .merge(df_description_embedding, on="appid", how="inner")
+            .merge(df_review_score, on="appid", how="inner")
+        )
+        # Qdrant keyed description points by id=appid, so duplicates collapsed on upsert
+        desc_merged = (
+            desc_merged
+            .drop_duplicates(subset=["appid"], keep="last")
+            .sort_values("appid", kind="stable")
+            .reset_index(drop=True)
+        )
+        if desc_merged.empty:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                                detail="No description rows survived the parquet merge.")
+
+        desc_vector_size = _vector_size(desc_merged["embedding"])
+        M = np.empty((len(desc_merged), desc_vector_size), dtype=np.float32)
+        _fill_f32(desc_merged["embedding"], M)
+
         self._desc_cache = (
-            np.array(appids, dtype=np.int64), 
-            names,
-            np.array(review_score, dtype=np.int64), 
+            desc_merged["appid"].to_numpy(dtype=np.int64),
+            desc_merged["name"].astype(str).tolist(),
+            desc_merged["review_score"].to_numpy(dtype=np.int64),
             M
         )
-        
-        with open(DESC_CACHE_PATH, "wb") as f:
-            pickle.dump(self._desc_cache, f)
-                    
+
+        _dump_cache(DESC_CACHE_PATH, self._desc_cache)
+
         return self._desc_cache
     
     def _build_review_cache(self):
@@ -125,41 +169,73 @@ class GameRecommender:
                 self._review_cache = pickle.load(f)
             return self._review_cache
         
-        buckets: dict[int, list] = {}
-        offset = None
-        while True:
-            records, offset = self.client.scroll(
-                collection_name=REVIEW_COLLECTION,
-                limit=SCROLL_SIZE,
-                offset=offset,
-                with_payload=['appid'],
-                with_vectors=True,
-            )
-            for p in records:
-                buckets.setdefault(int(p.payload["appid"]), []).append(p.vector)
-            if offset is None:
-                break
-        
-        reviews_per_game = 10 
-        appids = np.array(sorted(buckets), dtype=np.int64)
-        vector_size = len(buckets[int(appids[0])][0])
-        review_tensor = np.stack(
-            [np.asarray(buckets[i], dtype=np.float32) for i in appids.tolist()]
+        df_review = _read_parquet(DF_REVIEW_PATH, columns=["appid"] + REVIEW_COLS)
+        text_mask = np.ones(len(df_review), dtype=bool)
+        for col in REVIEW_COLS:
+            text_mask &= df_review[col].notna().to_numpy()
+        valid_appids = (
+            df_review.loc[text_mask, ["appid"]]
+            .drop_duplicates(subset=["appid"])
+            .reset_index(drop=True)
         )
-        
-        assert review_tensor.shape == (len(appids), reviews_per_game, vector_size)
-        
+        del df_review
+
+        df_review_embedding = _read_parquet(
+            DF_REVIEW_EMBEDDING_PATH, columns=["appid"] + EMBEDDING_COLS
+        )
+        emb_mask = np.ones(len(df_review_embedding), dtype=bool)
+        for col in EMBEDDING_COLS:
+            emb_mask &= df_review_embedding[col].notna().to_numpy()
+
+        review_merged = (
+            df_review_embedding[emb_mask]
+            .merge(valid_appids, on="appid", how="inner")
+            .drop_duplicates(subset=["appid"], keep="last")
+            .sort_values("appid", kind="stable")
+            .reset_index(drop=True)
+        )
+        del df_review_embedding
+        if review_merged.empty:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                                detail="No review rows survived the parquet merge.")
+
+        reviews_per_game = REVIEWS_PER_GAME
+        appids = review_merged["appid"].to_numpy(dtype=np.int64)
+        vector_size = _vector_size(review_merged[EMBEDDING_COLS[0]])
+
+        # preallocate and fill slot-by-slot, releasing each source column as we go
+        review_tensor = np.empty((len(appids), reviews_per_game, vector_size), dtype=np.float32)
+        for slot, col in enumerate(EMBEDDING_COLS):
+            _fill_f32(review_merged[col], review_tensor[:, slot, :])
+            del review_merged[col]
+
         mean_unit = review_tensor.mean(axis=1)
         centroid_norm = np.linalg.norm(mean_unit, axis=1)
-        
+
         self._review_cache = (review_tensor, appids, mean_unit, centroid_norm)
-        with open(REVIEW_CACHE_PATH, "wb") as f:
-            pickle.dump(self._review_cache, f)
+        _dump_cache(REVIEW_CACHE_PATH, self._review_cache)
 
         return self._review_cache
 
+    def _build_desc_index(self) -> dict[int, int]:
+        if self._desc_index is None:
+            appids, _, _, _ = self._build_desc_cache()
+            self._desc_index = {int(a): i for i, a in enumerate(appids.tolist())}
+        return self._desc_index
+
+    def _build_review_align(self):
+        """desc-row -> review-row mapping; identical for every query, so build once."""
+        if self._review_align is None:
+            desc_appid, _, _, _ = self._build_desc_cache()
+            _, review_appid, _, _ = self._build_review_cache()
+            pos = np.searchsorted(review_appid, desc_appid)
+            pos_clipped = np.clip(pos, 0, len(review_appid) - 1)
+            valid = review_appid[pos_clipped] == desc_appid
+            self._review_align = (valid, pos_clipped[valid])
+        return self._review_align
+
     def get_appid(self, id) -> int:
-        if isinstance(id, int):
+        if isinstance(id, (int, np.integer)):
             return id
         if isinstance(id, str):
             s = id.strip().strip('\'')
@@ -170,34 +246,55 @@ class GameRecommender:
             if appid is None:
                 raise HTTPException(status_code = status.HTTP_400_BAD_REQUEST,
                                     detail = f"No game found with name: {id!r}")
-            return appid
+            return int(appid)
         raise HTTPException(status_code = status.HTTP_400_BAD_REQUEST,
                             detail = f"identifier must be int or str, got {type(id)!r}")
 
     def get_point(self, appid: int) -> ScoredPoint:
-        result = self.client.retrieve(
-            collection_name=DESCRIPTION_COLLECTION,
-            ids=[appid],
-            with_payload=True,
-            with_vectors=True,
-        )
-        if not result:
+        appids, names, review_score, M = self._build_desc_cache()
+        idx = self._build_desc_index().get(int(appid))
+        if idx is None:
             raise HTTPException(status_code = status.HTTP_400_BAD_REQUEST,
                                 detail=f"No point found with appid {appid}")
-        return result[0]
-
+        return ScoredPoint(
+            id=int(appids[idx]),
+            score=1.0,
+            payload={
+                "appid": int(appids[idx]),
+                "name": names[idx],
+                "review_score": int(review_score[idx]),
+            },
+            vector=M[idx],
+        )
+        
     def description_similarity(self, query_point: ScoredPoint, n: int) -> list[ScoredPoint]:
         """cosine similarity of description embeddings"""
-        response = self.client.query_points(
-            collection_name=DESCRIPTION_COLLECTION,
-            query=query_point.vector,
-            limit=n + 1,                
-            with_payload=True,
-        )
-        hits = [h for h in response.points if h.id != query_point.id]
+        appids, names, review_score, M = self._build_desc_cache()
+        
+        q = np.asarray(query_point.vector, dtype=np.float32)
+        scores = M @ q
+
+        k = min(n + 1, scores.shape[0])
+        top = np.argpartition(-scores, k - 1)[:k]
+        top = top[np.argsort(-scores[top], kind="stable")]
+
+        hits = []
+        for i in top:
+            appid = int(appids[i])
+            if appid == int(query_point.id):
+                continue
+            hits.append(ScoredPoint(
+                id=appid,
+                score=float(scores[i]),
+                payload={
+                    "appid": appid,
+                    "name": names[i],
+                    "review_score": int(review_score[i]),
+                },
+            ))
         return hits[:n]
 
-    def review_similarity(self, query_appid, method = 2):
+    def review_similarity(self, query_appid, method = 0):
         tensor, appid, mean_unit, centroid_norm = self._build_review_cache()
     
         query_index = np.searchsorted(appid, query_appid)
@@ -210,7 +307,7 @@ class GameRecommender:
         if method == 0:
             q_centroid = mean_unit[query_index]
             q_centroid_norm = centroid_norm[query_index]
-            scores = (mean_unit @ q_centroid) / (centroid_norm * q_centroid_norm)
+            scores = (mean_unit @ q_centroid) / (centroid_norm * q_centroid_norm + ZERO_GUARD)
         
         #pairwise
         elif method == 1:
@@ -224,7 +321,7 @@ class GameRecommender:
             cos = tensor @ q.T 
             row_max_sum = cos.max(axis=2).sum(axis=1)
             col_max_sum = cos.max(axis=1).sum(axis=1)
-            scores = (row_max_sum + col_max_sum)/20.0
+            scores = (row_max_sum + col_max_sum)/(2.0 * REVIEWS_PER_GAME)
              
         else:
             raise HTTPException(status_code = status.HTTP_400_BAD_REQUEST,
@@ -233,6 +330,7 @@ class GameRecommender:
         scores[query_index] = 0.0
         return appid, scores
         
+    # OLD CODE FOR MATHMATICAL REFERENCE; NOT USED
     # @staticmethod
     # def review_centroid_similarity(va: np.ndarray, vb: np.ndarray) -> float:
     #     """
@@ -270,49 +368,13 @@ class GameRecommender:
     #     col_max_sum = cos.max(axis=0).sum()            # sum_j max_i
     #     return float((row_max_sum + col_max_sum) / (len(va) + len(vb)))
     
-    def _all_description_scores(self, query_vec: np.ndarray) -> tuple[list, list, list, list]:
-        # appids, names, review_scores, vectors = [], [], [], []
-        # offset = None
-        # while True:
-        #     records, offset = self.client.scroll(
-        #         collection_name=DESCRIPTION_COLLECTION,
-        #         limit=SCROLL_SIZE, 
-        #         offset=offset,
-        #         with_payload=["appid", "name", "review_score"],
-        #         with_vectors=True,
-        #     )
-        #     for p in records:
-        #         appids.append(int(p.payload["appid"]))
-        #         names.append(p.payload["name"])
-        #         review_scores.append(int(p.payload["review_score"]))
-        #         vectors.append(p.vector)
-        #     if offset is None:
-        #         break
-        
-        
+    def _all_description_scores(self, query_vec: np.ndarray) -> tuple[list, list, list, list]:        
         appids, names, review_scores, vectors = self._build_desc_cache()
         
         M = np.asarray(vectors, dtype=np.float32)
         desc_scores = (M @ query_vec)
         return appids, names, review_scores, desc_scores
-    
-    def _all_review_vectors(self) -> dict[int, np.ndarray]:
-        buckets: dict[int, list] = {}
-        offset = None
-        while True:
-            records, offset = self.client.scroll(
-                collection_name=REVIEW_COLLECTION,
-                limit=SCROLL_SIZE, 
-                offset=offset,
-                with_payload=["appid"], 
-                with_vectors=True,
-            )
-            for p in records:
-                buckets.setdefault(p.payload.get("appid"), []).append(p.vector)
-            if offset is None:
-                break
-        return {aid: np.asarray(vecs, dtype=np.float32) for aid, vecs in buckets.items()}
-    
+        
     def find_similar(self, id, n: int = 10, alpha: float = 0.5, method: int = 0) -> list[dict]:
         """
         Return the top n games most similar to id.

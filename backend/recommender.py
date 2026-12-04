@@ -57,7 +57,7 @@ class ScoredPoint:
 def _read_parquet(path: Path, columns: list[str] | None = None) -> pd.DataFrame:
     if not path.exists():
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                            detail=f"Required data file missing: {path}")
+                            detail=f"No {path}")
     try:
         return pd.read_parquet(path, columns=columns)
     except (ValueError, KeyError):
@@ -89,7 +89,6 @@ class GameRecommender:
         self._desc_cache = None 
         self._review_cache = None 
         self._desc_index = None 
-        self._review_align = None   
 
     def _build_name_to_appid(self) -> None:
         if self._name_to_appid is not None:
@@ -101,7 +100,7 @@ class GameRecommender:
             if not name:
                 continue
             key = name.strip().lower()
-            # On name collisions, keep the first one seen
+            # Keep the first one seen
             self._name_to_appid.setdefault(key, int(appid))
             
 
@@ -209,10 +208,10 @@ class GameRecommender:
             _fill_f32(review_merged[col], review_tensor[:, slot, :])
             del review_merged[col]
 
-        mean_unit = review_tensor.mean(axis=1)
-        centroid_norm = np.linalg.norm(mean_unit, axis=1)
+        centriod = review_tensor.mean(axis=1)
+        centroid_norm = np.linalg.norm(centriod, axis=1)
 
-        self._review_cache = (review_tensor, appids, mean_unit, centroid_norm)
+        self._review_cache = (review_tensor, appids, centriod, centroid_norm)
         _dump_cache(REVIEW_CACHE_PATH, self._review_cache)
 
         return self._review_cache
@@ -223,18 +222,7 @@ class GameRecommender:
             self._desc_index = {int(a): i for i, a in enumerate(appids.tolist())}
         return self._desc_index
 
-    def _build_review_align(self):
-        """desc-row -> review-row mapping; identical for every query, so build once."""
-        if self._review_align is None:
-            desc_appid, _, _, _ = self._build_desc_cache()
-            _, review_appid, _, _ = self._build_review_cache()
-            pos = np.searchsorted(review_appid, desc_appid)
-            pos_clipped = np.clip(pos, 0, len(review_appid) - 1)
-            valid = review_appid[pos_clipped] == desc_appid
-            self._review_align = (valid, pos_clipped[valid])
-        return self._review_align
-
-    def get_appid(self, id) -> int:
+    def _get_appid(self, id) -> int:
         if isinstance(id, (int, np.integer)):
             return id
         if isinstance(id, str):
@@ -250,7 +238,7 @@ class GameRecommender:
         raise HTTPException(status_code = status.HTTP_400_BAD_REQUEST,
                             detail = f"identifier must be int or str, got {type(id)!r}")
 
-    def get_point(self, appid: int) -> ScoredPoint:
+    def _get_point(self, appid: int) -> ScoredPoint:
         appids, names, review_score, M = self._build_desc_cache()
         idx = self._build_desc_index().get(int(appid))
         if idx is None:
@@ -267,35 +255,8 @@ class GameRecommender:
             vector=M[idx],
         )
         
-    def description_similarity(self, query_point: ScoredPoint, n: int) -> list[ScoredPoint]:
-        """cosine similarity of description embeddings"""
-        appids, names, review_score, M = self._build_desc_cache()
-        
-        q = np.asarray(query_point.vector, dtype=np.float32)
-        scores = M @ q
-
-        k = min(n + 1, scores.shape[0])
-        top = np.argpartition(-scores, k - 1)[:k]
-        top = top[np.argsort(-scores[top], kind="stable")]
-
-        hits = []
-        for i in top:
-            appid = int(appids[i])
-            if appid == int(query_point.id):
-                continue
-            hits.append(ScoredPoint(
-                id=appid,
-                score=float(scores[i]),
-                payload={
-                    "appid": appid,
-                    "name": names[i],
-                    "review_score": int(review_score[i]),
-                },
-            ))
-        return hits[:n]
-
-    def review_similarity(self, query_appid, method = 0):
-        tensor, appid, mean_unit, centroid_norm = self._build_review_cache()
+    def _review_similarity(self, query_appid, method = 0):
+        tensor, appid, centriod, centroid_norm = self._build_review_cache()
     
         query_index = np.searchsorted(appid, query_appid)
         if query_index >= len(appid) or query_index < 0 or appid[query_index] != query_appid:
@@ -305,9 +266,9 @@ class GameRecommender:
         scores = None 
         #centroid
         if method == 0:
-            q_centroid = mean_unit[query_index]
+            q_centroid = centriod[query_index]
             q_centroid_norm = centroid_norm[query_index]
-            scores = (mean_unit @ q_centroid) / (centroid_norm * q_centroid_norm + ZERO_GUARD)
+            scores = (centriod @ q_centroid) / (centroid_norm * q_centroid_norm + ZERO_GUARD)
         
         #pairwise
         elif method == 1:
@@ -368,7 +329,7 @@ class GameRecommender:
     #     col_max_sum = cos.max(axis=0).sum()            # sum_j max_i
     #     return float((row_max_sum + col_max_sum) / (len(va) + len(vb)))
     
-    def _all_description_scores(self, query_vec: np.ndarray) -> tuple[list, list, list, list]:        
+    def _description_similarity(self, query_vec: np.ndarray) -> tuple[list, list, list, list]:        
         appids, names, review_scores, vectors = self._build_desc_cache()
         
         M = np.asarray(vectors, dtype=np.float32)
@@ -392,23 +353,13 @@ class GameRecommender:
             List of dicts: {"appid", "name", "review_score", "score"}
         """
 
-        appid = self.get_appid(id)
-        query_point = self.get_point(appid)
-        if alpha >= 1.0:
-            hits = self.description_similarity(query_point, n)
-            return [
-                {
-                    "appid": h.payload.get("appid"),
-                    "name": h.payload.get("name"),
-                    "review_score": h.payload.get("review_score"),
-                    "score": float(h.score) if h.score is not None else None,
-                }
-                for h in hits
-            ]
+        appid = self._get_appid(id)
+        query_point = self._get_point(appid)
+        alpha = max(0, min(alpha, 1.0))
             
         query_vec = np.asarray(query_point.vector, dtype=np.float32)
-        desc_appid, name, review_scores, desc_sim = self._all_description_scores(query_vec)
-        review_appid, review_sim = self.review_similarity(appid, method)
+        desc_appid, name, review_scores, desc_sim = self._description_similarity(query_vec)
+        review_appid, review_sim = self._review_similarity(appid, method)
         
         desc_appid = np.asarray(desc_appid, dtype=np.int64)
         review_scores = np.asarray(review_scores, dtype=np.int64)

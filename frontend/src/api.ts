@@ -1,6 +1,7 @@
 import type { ApiInput, Recommendation } from './types';
 
 const API_LINK = 'http://localhost:8000'
+// const API_LINK = import.meta.env.API_URL
 
 export async function fetchDiscovery(params: ApiInput): Promise<Recommendation[]> {
   const qs = new URLSearchParams({

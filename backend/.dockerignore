@@ -1,1 +1,8 @@
-__pycache__
+data/steam_data/details/
+data/steam_data/reviews/
+data/steam_data/tags_scraped/
+data/steam_data/tags_steamspy/
+data/.env
+__pycache__/
+*.pyc
+.venv/

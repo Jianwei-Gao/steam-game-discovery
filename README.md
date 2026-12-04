@@ -7,7 +7,7 @@
 
 If you want to try crawl the data yourself\
 [Google Colab (highly recommended)](https://colab.research.google.com/) or [Jupyter (local run)](https://jupyter.org/)  
-## Setup
+## Setup (local)
 ### 0. Download data from release and extract it into backend/data/steam_data/
 OPTIONAL: If you want to try fetch the data yourself (takes around 2-3 days). You do not need to run these if you download the data from release. 
 ```
@@ -33,7 +33,7 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-### 2 Start up Qdrant embedding database and fastapi server in docker 
+### 2 Start up fastapi backend server in docker 
 ```
 #takes around 5 minute for first compose up
 #creator allocated 8 cpu core and 8gb memory allocated for docker engine, may get away with less
@@ -81,15 +81,14 @@ steam-game-discovery/
 │   │   └── fetch_data.py
 │   ├── cache/
 │   │   └── *.pkl # description and review cache generated when running recommender.py 
-│   ├── qdrant_data/* # qdrant database data generated when running qdrant database in docker
 │   ├── api.py
-│   ├── qdrant_setup.py
 │   ├── recommender.py
 │   ├── .dockerignore
 │   ├── dockerfile
 │   └── docker-compose.yaml
 ├── frontend/
-│   ├── *
+│   ├── src/    # frontend ts&css code
+│   ├── *       # other frontend config files 
 │   ├── .dockerignore
 │   ├── dockerfile
 │   └── docker-compose.yaml

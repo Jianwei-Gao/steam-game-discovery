@@ -10,9 +10,9 @@ const gameListByAppid = new Map<number, GameListItem>();
 for (const g of gameList) gameListByAppid.set(g.appid, g);
 
 const METHOD_OPTIONS: { value: Method; label: string }[] = [
-  { value: 0, label: '0' },
-  { value: 1, label: '1' },
-  { value: 2, label: '2' },
+  { value: 0, label: 'centroid' },
+  { value: 1, label: 'enumerate' },
+  { value: 2, label: 'best match' },
 ];
 
 const MAX_SUGGESTIONS = 8;
@@ -213,7 +213,7 @@ export default function App() {
           </div>
 
           <div className="field">
-            <label htmlFor="alpha">alpha (number)</label>
+            <label htmlFor="alpha">weights (number between 0.0 and 1.0)</label>
             <input
               id="alpha"
               type="number"

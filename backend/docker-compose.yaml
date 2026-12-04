@@ -5,7 +5,7 @@ services:
   api:
     build:
       context: .
-      dockerfile: dockerfile 
+      dockerfile: local.backend.dockerfile 
     restart: always
     container_name: api
     ports:
@@ -23,8 +23,3 @@ services:
         limits:
           cpus: "4"
           memory: 6g
-
-configs:
-  qdrant_config:
-    content: |
-      log_level: INFO
